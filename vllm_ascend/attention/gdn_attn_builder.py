@@ -1623,14 +1623,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 assert spec_conv_prefix_src is not None
                 assert self.spec_conv_window_rows is not None and self.spec_conv_prefix_src is not None
                 if self._TREE_RECOVERSSM and graph_request_count > num_spec_decodes:
-                    # Window indices address [request history, packed tokens].
-                    # The graph reserves history for inactive requests too.
-                    history_width = spec_conv_prefix_src.size(1)
-                    spec_conv_window_rows = torch.where(
-                        spec_conv_window_rows >= num_spec_decodes * history_width,
-                        spec_conv_window_rows + (graph_request_count - num_spec_decodes) * history_width,
-                        spec_conv_window_rows,
-                    )
                     self.spec_conv_prefix_src[num_spec_decodes:graph_request_count].zero_()
                 self.spec_conv_window_rows[: spec_conv_window_rows.size(0)].copy_(
                     spec_conv_window_rows, non_blocking=True
