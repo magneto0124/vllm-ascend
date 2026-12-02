@@ -52,17 +52,17 @@ def build_tree_replay_paths(
     # backward walk, including for rows that verify only their leading token.
     chain = torch.arange(parents.shape[1], device=parents.device)
     parents = torch.where(num_nodes[:, None] > 0, parents, chain).long()
-    parents = torch.nn.functional.pad(parents, (1, 0), value=-1)
+    parents_with_root = torch.nn.functional.pad(parents, (1, 0), value=-1)
     ancestors = [nodes]
     for _ in range(1, path_width):
         node = ancestors[-1]
-        ancestors.append(torch.where(node >= 0, parents[rows, node.clamp_min(0)], -1))
+        ancestors.append(torch.where(node >= 0, parents_with_root[rows, node.clamp_min(0)], -1))
     reverse_paths = torch.stack(ancestors, dim=1)
     lengths = (reverse_paths >= 0).sum(dim=1)
     forward_columns = lengths[:, None] - 1 - torch.arange(path_width, device=parents.device)
     paths = reverse_paths.gather(1, forward_columns.clamp_min(0)).masked_fill(forward_columns < 0, -1)
     paths, lengths = paths.to(torch.int32), lengths.to(torch.int32)
-    owners = build_tree_leaf_owners(paths, lengths, query_start_loc, parents.shape[1])
+    owners = build_tree_leaf_owners(paths, lengths, query_start_loc, parents_with_root.shape[1])
     return paths, lengths, owners
 
 

@@ -22,24 +22,34 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     trace_launches,
     verify,
 )
+from vllm_ascend.attention.gdn_recoverssm_metadata import build_tree_replay_paths  # noqa: E402
 from vllm_ascend.ops.triton.gdn import gdn_recoverssm_verify as gdn  # noqa: E402
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit  # noqa: E402
 
 npu = pytest.fixture(npu_device, name="npu")
 
 
-@pytest.mark.parametrize("paths", [
-    ((0,),),
-    ((0,), (0, 1), (0, 1, 2), (0, 1, 2, 3)),
-    ((0,), (0, 1), (0, 2), (0, 3)),
-    ((2, 0), (2, 3, 1), (2,), (2, 3), (2, 0, 4)),
-    ((0,), (0, 1), (0, 1, 2), (0, 3), (0, 1, 2, 4)),
-], ids=["root", "chain", "star", "unordered_branches", "unequal_depths"])
+@pytest.mark.parametrize(
+    "paths, accepted_slot",
+    [
+        pytest.param(((0,),), 0, id="root"),
+        pytest.param(((0,), (0, 1), (0, 1, 2), (0, 1, 2, 3)), 1, id="chain"),
+        pytest.param(((0,), (0, 1), (0, 2), (0, 3)), 1, id="star"),
+        pytest.param(((2, 0), (2, 3, 1), (2,), (2, 3), (2, 0, 4)), 1, id="unordered_branches"),
+        pytest.param(((0,), (0, 1), (0, 1, 2), (0, 3), (0, 1, 2, 4)), 1, id="unequal_depths"),
+        *(
+            pytest.param(
+                ((0,), (0, 1), *((0, node) for node in range(2, drafts)), (0, 1, drafts)),
+                drafts,
+                id=f"full_tree_{drafts}_drafts",
+            )
+            for drafts in (15, 32)
+        ),
+    ],
+)
 @pytest.mark.parametrize("graph_mode", [False, True])
-def test_tree_verify_and_commit_selected_path(npu, record_property, paths, graph_mode):
+def test_tree_verify_and_commit_selected_path(npu, record_property, paths, accepted_slot, graph_mode):
     hk, hv, key, value = 2, 4, 7, 5
-    # Two branches share the leading target at slot 2. Rows are packed by
-    # node slot, so root-to-node execution order differs from layout order.
     nodes, depth = len(paths), max(map(len, paths))
     layer, _ = packed_layer(npu, 3, hk, hv, key, value, nodes, torch.float32, False)
     _, checkpoint, replay = layer.kv_cache
@@ -49,7 +59,6 @@ def test_tree_verify_and_commit_selected_path(npu, record_property, paths, graph
     expected = torch.empty_like(v, dtype=torch.float64)
     expected_records = torch.empty(hv, nodes, value + key + 1, dtype=torch.float64)
     expected_states = []
-    accepted_slot = min(1, nodes - 1)
     for node, path in enumerate(paths):
         slots = list(path)
         path_inputs = (a_log, a[slots], b[:, slots], bias, q[:, slots], k[:, slots], v[:, slots])
@@ -58,13 +67,20 @@ def test_tree_verify_and_commit_selected_path(npu, record_property, paths, graph
         expected_records[:, node] = records[1][:, -1]
         expected_states.append(history[0][-1])
 
-    path_table = torch.tensor(
-        [list(path) + [-1] * (depth - len(path)) for path in paths], dtype=torch.int32, device=npu
-    )
-    lengths = torch.tensor(list(map(len, paths)), dtype=torch.int32, device=npu)
     offsets = torch.tensor([0, nodes], dtype=torch.int32, device=npu)
     source = torch.tensor([1], dtype=torch.int32, device=npu)
-    owners = gdn.build_tree_leaf_owners(path_table, lengths, offsets, nodes)
+    expected_paths = [list(path) + [-1] * (depth - len(path)) for path in paths]
+    if paths[0] == (0,):
+        parents = torch.tensor([[path[-2] for path in paths[1:]]], dtype=torch.int32, device=npu)
+        num_drafts = torch.tensor([nodes - 1], dtype=torch.int32, device=npu)
+        path_table, lengths, owners = build_tree_replay_paths(parents, num_drafts, offsets, nodes, depth)
+        assert path_table.cpu().tolist() == expected_paths
+        assert lengths.cpu().tolist() == list(map(len, paths))
+    else:
+        # Exercise the standalone operator's support for a root outside slot zero.
+        path_table = torch.tensor(expected_paths, dtype=torch.int32, device=npu)
+        lengths = torch.tensor(list(map(len, paths)), dtype=torch.int32, device=npu)
+        owners = gdn.build_tree_leaf_owners(path_table, lengths, offsets, nodes)
     expected_owners = [
         max((i for i, path in enumerate(paths) if node in path), key=lambda i: (len(paths[i]), i))
         for node in range(nodes)
