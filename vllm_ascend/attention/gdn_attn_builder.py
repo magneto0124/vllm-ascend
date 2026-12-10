@@ -2558,11 +2558,10 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         # All shape-only fields are still valid in the builder's capture
         # buffers. Refresh every data-dependent field from this group's pages.
         spec = metadata.spec_decode_metadata
-        table = mamba_get_block_table_tensor(
+        table = self._get_mamba_block_table(
             block_table,
             seq_lens,
-            self.kv_cache_spec,
-            self.vllm_config.cache_config.mamba_cache_mode,
+            get_mamba_cache_mode(self.vllm_config.cache_config),
         )
         pool = id(self.num_accepted_tokens)
         if not self._using_full_tree_inputs or pool not in tree._written_graph_inputs:
